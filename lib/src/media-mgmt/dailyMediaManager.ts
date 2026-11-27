@@ -173,8 +173,8 @@ export class DailyMediaManager extends MediaManager {
     this._connected = false;
   }
 
-  async interruptBotAudio(): Promise<unknown> {
-    return this._wavStreamPlayer?.interrupt();
+  async interruptBotAudio(waitForPlaybackOffset = true): Promise<unknown> {
+    return this._wavStreamPlayer?.interrupt(waitForPlaybackOffset);
   }
 
   bufferBotAudio(

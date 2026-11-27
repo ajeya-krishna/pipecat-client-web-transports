@@ -45,9 +45,12 @@ export abstract class MediaManager {
 
   /**
    * Stop bot audio playback and discard any buffered bot audio, e.g. when
-   * the bot has been interrupted.
+   * the bot has been interrupted. Resolve once fresh audio can be queued
+   * independently of the interrupted stream.
+   *
+   * The optional flag lets the player skip waiting for a playback offset.
    */
-  abstract interruptBotAudio(): Promise<unknown>;
+  abstract interruptBotAudio(waitForPlaybackOffset?: boolean): Promise<unknown>;
 
   abstract bufferBotAudio(
     data: ArrayBuffer | Int16Array,
@@ -153,8 +156,8 @@ export class WavMediaManager extends MediaManager {
     this._initialized = false;
   }
 
-  async interruptBotAudio(): Promise<unknown> {
-    return this._wavStreamPlayer.interrupt();
+  async interruptBotAudio(waitForPlaybackOffset = true): Promise<unknown> {
+    return this._wavStreamPlayer.interrupt(waitForPlaybackOffset);
   }
 
   bufferBotAudio(

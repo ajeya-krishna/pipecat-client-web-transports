@@ -42,6 +42,7 @@ export class WebSocketTransport extends Transport {
   private _mediaManager: MediaManager;
   private _serializer: WebSocketSerializer;
   private _recorderSampleRate: number;
+  private _stopReceiving?: () => void;
 
   constructor(opts: WebSocketTransportConstructorOptions = {}) {
     super();
@@ -169,9 +170,12 @@ export class WebSocketTransport extends Transport {
   }
 
   async _disconnect(): Promise<void> {
+    const ws = this._ws;
+    this._stopReceiving?.();
+    this._stopReceiving = undefined;
     this.state = "disconnecting";
     await this._mediaManager.disconnect();
-    await this._ws?.close();
+    await ws?.close();
     this.state = "disconnected";
     this._callbacks.onDisconnected?.();
   }
@@ -229,28 +233,52 @@ export class WebSocketTransport extends Transport {
     const ws = new ReconnectingWebSocket(url, undefined, {
       parseBlobToJson: false,
     });
+    this._stopReceiving?.();
+    let incoming = { active: true, tail: Promise.resolve() };
+    const stopReceiving = () => {
+      incoming.active = false;
+    };
+    this._stopReceiving = stopReceiving;
+
     // disabling the keep alive, there is no API for it inside Pipecat
     ws.keepAliveInterval = 0;
     ws.on("open", () => {
+      if (!incoming.active && this._stopReceiving === stopReceiving) {
+        incoming = { active: true, tail: Promise.resolve() };
+      }
       logger.debug("Websocket connection opened");
     });
-    ws.on("message", async (data: any) => {
-      try {
-        const parsed = await this._serializer.deserialize(data);
-        if (parsed.type === "audio") {
-          this._mediaManager.bufferBotAudio(parsed.audio);
-        } else if (parsed.type === "message") {
-          if (parsed.message.label === "rtvi-ai") {
-            this._onMessage(parsed.message);
-          }
-        } else if (parsed.type === "interruption") {
-          // The bot was interrupted server-side; flush any buffered bot audio
-          // so playback stops immediately.
-          await this._mediaManager.interruptBotAudio();
-        }
-      } catch (e) {
-        logger.error("Failed to deserialize incoming message", e);
+    ws.on("message", (data: unknown) => {
+      const receiver = incoming;
+      if (!receiver.active) {
+        return;
       }
+      // Blob reads may settle out of order. Apply an interruption after
+      // preceding audio has been queued and before queuing subsequent audio.
+      receiver.tail = receiver.tail
+        .then(async () => {
+          if (!receiver.active) {
+            return;
+          }
+          const parsed = await this._serializer.deserialize(data);
+          if (!receiver.active) {
+            return;
+          }
+          if (parsed.type === "audio") {
+            this._mediaManager.bufferBotAudio(parsed.audio);
+          } else if (parsed.type === "message") {
+            if (parsed.message.label === "rtvi-ai") {
+              this._onMessage(parsed.message);
+            }
+          } else if (parsed.type === "interruption") {
+            await this._mediaManager.interruptBotAudio(false);
+          }
+        })
+        .catch((error) => {
+          if (receiver.active) {
+            logger.error("Failed to handle incoming websocket message", error);
+          }
+        });
     });
     ws.on("error", (error: Error) => {
       this.connectionError(`websocket error: ${error}`);
@@ -259,6 +287,7 @@ export class WebSocketTransport extends Transport {
       this.connectionError("websocket connection timed out");
     });
     ws.on("close", (code: number) => {
+      stopReceiving();
       this.connectionError(`websocket connection closed. Code: ${code}`);
     });
     ws.on("reconnect-failed", () => {

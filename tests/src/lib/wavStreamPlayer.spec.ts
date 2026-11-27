@@ -26,6 +26,9 @@ class FakeWorkletNode {
   interrupted = false;
   connect = vi.fn();
   disconnect = vi.fn();
+  replyWithOffset = (message: PortMessage) => {
+    queueMicrotask(() => this.port.onmessage?.(message));
+  };
   port: {
     onmessage: ((e: PortMessage) => void) | null;
     postMessage: (msg: Record<string, unknown>) => void;
@@ -54,11 +57,9 @@ class FakeWorkletNode {
         .reduce((n, w) => n + w.length, 0);
       if (msg.event === "interrupt") this.interrupted = true;
       // The worklet answers on its next turn, never synchronously.
-      queueMicrotask(() =>
-        this.port.onmessage?.({
-          data: { event: "offset", requestId: msg.requestId, trackId, offset },
-        })
-      );
+      this.replyWithOffset({
+        data: { event: "offset", requestId: msg.requestId, trackId, offset },
+      });
     }
   }
 
@@ -98,6 +99,7 @@ describe("WavStreamPlayer interrupt", () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
 
@@ -126,6 +128,56 @@ describe("WavStreamPlayer interrupt", () => {
     expect(FakeWorkletNode.created[1].writes).toEqual([
       { trackId: "default", length: 256 },
     ]);
+  });
+
+  test("can accept fresh audio without waiting for an interrupted stream's offset", async () => {
+    player.add16BitPCM(chunk(), "interrupted");
+    const previous = FakeWorkletNode.created[0];
+    let acknowledge!: () => void;
+    previous.replyWithOffset = (message) => {
+      acknowledge = () => previous.port.onmessage?.(message);
+    };
+
+    await expect(player.interrupt(false)).resolves.toBeNull();
+    expect(previous.interrupted).toBe(true);
+    player.add16BitPCM(chunk(), "fresh");
+    expect(FakeWorkletNode.created[1].writes).toEqual([
+      { trackId: "fresh", length: 256 },
+    ]);
+    acknowledge();
+    await vi.waitFor(() =>
+      expect(player.interruptedTrackIds.interrupted).toBe(true)
+    );
+  });
+
+  test("handles errors from an interrupt whose offset is not awaited", async () => {
+    player.add16BitPCM(chunk());
+    const error = new Error("could not interrupt");
+    vi.spyOn(player, "getTrackSampleOffset").mockImplementationOnce(
+      async () => {
+        player.stream = null;
+        throw error;
+      }
+    );
+    const logError = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    await expect(player.interrupt(false)).resolves.toBeNull();
+    expect(logError).toHaveBeenCalledWith(
+      "Failed to interrupt audio playback:",
+      error
+    );
+  });
+
+  test("reports an interrupt request failure before the stream is released", async () => {
+    player.add16BitPCM(chunk());
+    const previous = FakeWorkletNode.created[0];
+    const error = new Error("could not request interrupt");
+    vi.spyOn(previous.port, "postMessage").mockImplementationOnce(() => {
+      throw error;
+    });
+
+    await expect(player.interrupt(false)).rejects.toBe(error);
+    expect(player.stream).toBe(previous);
   });
 
   test("untagged audio still plays after an interrupt followed by a reconnect", async () => {
